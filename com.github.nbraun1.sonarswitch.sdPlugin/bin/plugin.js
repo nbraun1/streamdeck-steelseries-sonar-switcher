@@ -4,7 +4,7 @@ const { WebSocketClient } = require('./ws');
 const { log } = require('./log');
 const sonar = require('./sonar');
 const store = require('./store');
-const { buildPlan, normalizeSettings } = require('./settings');
+const { buildPlan, normalizeSettings, remapDevices } = require('./settings');
 
 const PROFILE_ACTION = 'com.github.nbraun1.sonarswitch.profile';
 const POLL_INTERVAL_MS = 3000;
@@ -84,10 +84,11 @@ function unsupportedMode(mode) {
   return new sonar.SonarError('UNSUPPORTED_MODE', `Sonar is in "${mode}" mode - only classic mode is supported`, { mode });
 }
 
-// Applies a plan to Sonar. Returns what was applied (with resolved device ids)
-// and the names of the devices used. With skipMissing, devices that are not
-// available are left out instead of failing the whole plan.
-async function applyPlan(plan, names, { skipMissing = false } = {}) {
+// Applies a plan to Sonar. Returns what was applied (with resolved device ids),
+// the names of the devices used and the names of devices that were not
+// available (e.g. a headset that is switched off). Those are left out; the
+// rest of the plan, mute and volume included, is still applied.
+async function applyPlan(plan, names) {
   const mode = await sonar.getMode();
   if (mode !== 'classic') throw unsupportedMode(mode);
 
@@ -95,18 +96,24 @@ async function applyPlan(plan, names, { skipMissing = false } = {}) {
   const applied = { devices: {}, mute: { ...plan.mute }, volume: { ...plan.volume } };
   const appliedNames = {};
 
+  // Resolve every device before switching anything, so a missing device never
+  // leaves Sonar half switched.
+  const targets = {};
+  const missing = new Set();
+  for (const [ch, id] of Object.entries(plan.devices)) {
+    try {
+      targets[ch] = resolveDevice(id, ch === 'mic' ? devices.inputs : devices.outputs, names);
+    } catch (e) {
+      if (e.code !== 'DEVICE_NOT_FOUND') throw e;
+      log(`skipping ${ch}:`, e);
+      missing.add(e.params.device);
+    }
+  }
+
   // Only switch channels whose device actually changes: a switch rebuilds the
   // channel's audio path.
   const switched = [];
-  for (const [ch, id] of Object.entries(plan.devices)) {
-    let device;
-    try {
-      device = resolveDevice(id, ch === 'mic' ? devices.inputs : devices.outputs, names);
-    } catch (e) {
-      if (!skipMissing) throw e;
-      log(`skipping ${ch}:`, e);
-      continue;
-    }
+  for (const [ch, device] of Object.entries(targets)) {
     if (current.devices[ch] !== device.id) {
       await sonar.setDevice(ch, device.id);
       switched.push(ch);
@@ -124,22 +131,31 @@ async function applyPlan(plan, names, { skipMissing = false } = {}) {
     await sleep(SETTLE_RESEND_MS);
     await sonar.setMuteAndVolume({ mute: {}, volume: plan.volume, current: await sonar.getState(), virtual: devices.virtual });
   }
-  return { applied, names: appliedNames };
+  return { applied, names: appliedNames, missing: [...missing] };
 }
 
 let restoreCancelled = false;
 
+// Returns the names of skipped devices and, if devices were found under a new
+// id, the settings with those ids updated (otherwise null).
 function applyProfile(context, settings) {
   // A key press wins over a restore that is still waiting for GG/Sonar.
   restoreCancelled = true;
   return exclusive(async () => {
-    const { applied, names } = await applyPlan(buildPlan(settings), settings.names);
+    const plan = buildPlan(settings);
+    const { applied, names, missing } = await applyPlan(plan, settings.names);
     try {
       store.record(applied, names);
     } catch (e) {
       log('could not save state:', e);
     }
     log('applied', context, applied);
+
+    const remap = {};
+    for (const [ch, id] of Object.entries(plan.devices)) {
+      if (applied.devices[ch] && applied.devices[ch] !== id) remap[id] = applied.devices[ch];
+    }
+    return { missing, updated: remapDevices(settings, remap, names) };
   });
 }
 
@@ -161,7 +177,7 @@ async function restoreOnStartup() {
     try {
       const done = await exclusive(async () => {
         if (restoreCancelled) return false;
-        await applyPlan(plan, saved.names, { skipMissing: true });
+        await applyPlan(plan, saved.names);
         return true;
       });
       log(done ? `restored state from ${store.STATE_FILE}` : 'restore skipped: a key was pressed', plan);
@@ -184,9 +200,22 @@ async function restoreOnStartup() {
 // context -> { settings, state, lastError }
 const visible = new Map();
 
-function matches(plan, current) {
+// Devices are found the way applyPlan finds them: by id, else by saved name.
+// applyPlan skips devices that are not available, so such a device still
+// matches as long as the channel is not on another available device either.
+function matches(plan, current, devices, names) {
   if (isEmpty(plan)) return false;
-  for (const [ch, id] of Object.entries(plan.devices)) if (current.devices[ch] !== id) return false;
+  for (const [ch, id] of Object.entries(plan.devices)) {
+    const list = ch === 'mic' ? devices.inputs : devices.outputs;
+    let device;
+    try {
+      device = resolveDevice(id, list, names);
+    } catch {
+      if (list.some((d) => d.id === current.devices[ch])) return false;
+      continue;
+    }
+    if (current.devices[ch] !== device.id) return false;
+  }
   for (const [ch, muted] of Object.entries(plan.mute)) if (current.mute[ch] !== muted) return false;
   for (const [ch, volume] of Object.entries(plan.volume)) {
     if (current.volume[ch] === undefined || Math.abs(current.volume[ch] - volume) > 0.006) return false;
@@ -208,9 +237,12 @@ async function refreshStates() {
   if (polling || visible.size === 0) return;
   polling = true;
   try {
-    const current = await sonar.getState();
+    const [current, devices] = await Promise.all([sonar.getState(), sonar.getAudioDevices()]);
     lastPollError = null;
-    for (const [context, entry] of visible) setKeyState(context, matches(buildPlan(entry.settings), current) ? 1 : 0);
+    for (const [context, entry] of visible) {
+      const lit = matches(buildPlan(entry.settings), current, devices, entry.settings.names);
+      setKeyState(context, lit ? 1 : 0);
+    }
   } catch (e) {
     if (lastPollError !== e.message) log('poll failed:', e);
     lastPollError = e.message;
@@ -229,16 +261,18 @@ function toInspectorError(e) {
   return { code: e.code || 'UNKNOWN', params: e.params || {}, message: e.message };
 }
 
-// Device lists, Sonar's current setup and the last error a key press ran into.
+// Device lists, Sonar's current setup, the last error a key press ran into and
+// the devices the last key press had to skip.
 async function inspectorData(context) {
   const entry = visible.get(context);
   const lastError = entry && entry.lastError ? toInspectorError(entry.lastError) : null;
+  const lastSkipped = (entry && entry.lastSkipped) || [];
   try {
     const [mode, { outputs, inputs }, current] = await Promise.all([sonar.getMode(), sonar.getAudioDevices(), sonar.getState()]);
     const error = mode !== 'classic' ? toInspectorError(unsupportedMode(mode)) : null;
-    return { type: 'devices', mode, outputs, inputs, current, error, lastError };
+    return { type: 'devices', mode, outputs, inputs, current, error, lastError, lastSkipped };
   } catch (e) {
-    return { type: 'devices', error: toInspectorError(e), lastError, outputs: [], inputs: [] };
+    return { type: 'devices', error: toInspectorError(e), lastError, lastSkipped, outputs: [], inputs: [] };
   }
 }
 
@@ -276,12 +310,23 @@ async function handleEvent(msg) {
     case 'keyUp': {
       const entry = visible.get(context);
       try {
-        await applyProfile(context, normalizeSettings(payload.settings).settings);
-        if (entry) entry.lastError = null;
+        const { missing, updated } = await applyProfile(context, normalizeSettings(payload.settings).settings);
+        if (updated) {
+          send('setSettings', context, updated);
+          if (entry) entry.settings = updated;
+          log('updated device ids', context);
+        }
+        if (entry) {
+          entry.lastError = null;
+          entry.lastSkipped = missing;
+        }
         send('showOk', context);
       } catch (e) {
         log('apply failed:', e);
-        if (entry) entry.lastError = e;
+        if (entry) {
+          entry.lastError = e;
+          entry.lastSkipped = [];
+        }
         send('showAlert', context);
       }
       refreshStates();

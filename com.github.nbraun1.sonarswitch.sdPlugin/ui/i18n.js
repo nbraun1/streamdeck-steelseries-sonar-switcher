@@ -24,6 +24,7 @@ const STRINGS = {
     'tools.hint':
       '“Reload devices” fetches the current device list from Sonar. “Use current setup” fills all fields with Sonar’s current devices, mute states and volumes.',
     'lastError': 'Last key press failed: {message}',
+    'lastSkipped': 'Last key press skipped devices that were not found: {devices}',
     'error.GG_NOT_FOUND': 'SteelSeries GG not found',
     'error.GG_NOT_RUNNING': 'SteelSeries GG is not running',
     'error.SONAR_DISABLED': 'Sonar is disabled in SteelSeries GG',
@@ -49,6 +50,7 @@ const STRINGS = {
     'tools.hint':
       '„Geräte neu laden“ holt die aktuelle Geräteliste von Sonar. „Aktuellen Stand übernehmen“ füllt alle Felder mit den aktuellen Geräten, Stummschaltungen und Lautstärken aus Sonar.',
     'lastError': 'Letzter Tastendruck fehlgeschlagen: {message}',
+    'lastSkipped': 'Letzter Tastendruck hat nicht gefundene Geräte übersprungen: {devices}',
     'error.GG_NOT_FOUND': 'SteelSeries GG nicht gefunden',
     'error.GG_NOT_RUNNING': 'SteelSeries GG läuft nicht',
     'error.SONAR_DISABLED': 'Sonar ist in SteelSeries GG deaktiviert',

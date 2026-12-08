@@ -13,6 +13,7 @@
       --accent: #f97316;
       --ok: #5fb760;
       --err: #e05252;
+      --warn: #e0b252;
     }
     * { box-sizing: border-box; }
     html, body {
@@ -68,6 +69,7 @@
     .status { margin: 2px 0 0 0; }
     .status.ok { color: var(--ok); }
     .status.err { color: var(--err); }
+    .status.warn { color: var(--warn); }
     .hidden { display: none !important; }
     .buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   </style>
@@ -79,6 +81,7 @@
     <div>
       <div id="status" class="status" data-i18n="status.connecting"></div>
       <div id="lastError" class="status err hidden"></div>
+      <div id="lastSkipped" class="status warn hidden"></div>
     </div>
   </div>
 
@@ -274,6 +277,10 @@
       const last = data.lastError;
       $('lastError').classList.toggle('hidden', !last);
       $('lastError').textContent = last ? t('lastError', { message: translateError(last) }) : '';
+
+      const skipped = data.lastSkipped || [];
+      $('lastSkipped').classList.toggle('hidden', skipped.length === 0);
+      $('lastSkipped').textContent = skipped.length ? t('lastSkipped', { devices: skipped.join(', ') }) : '';
     }
 
     // Keep id -> name for every selected device so the plugin can find it again

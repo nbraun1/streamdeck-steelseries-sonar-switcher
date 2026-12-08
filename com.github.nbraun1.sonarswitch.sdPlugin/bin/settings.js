@@ -109,4 +109,34 @@ function normalizeSettings(settings) {
   return { settings: n, changed: n !== s };
 }
 
-module.exports = { buildPlan, normalizeSettings };
+// ---------------------------------------------------------------- stale device ids
+
+const DEVICE_FIELDS = ['output', 'mic', ...OUTPUT_CHANNELS.map((ch) => `out_${ch}`)];
+
+// Device ids can change (e.g. driver reinstall) while the plugin still finds
+// the device by its saved name. Replaces such ids with the current ones so the
+// property inspector shows the device as selected again.
+//   remap: old id -> current id, names: current id -> name
+// Returns the settings to store, or null if nothing changed.
+function remapDevices(s, remap, names) {
+  const n = { ...s };
+  let changed = false;
+  for (const field of DEVICE_FIELDS) {
+    const next = remap[n[field]];
+    if (next && next !== n[field]) {
+      n[field] = next;
+      changed = true;
+    }
+  }
+  if (!changed) return null;
+
+  const oldNames = s.names || {};
+  n.names = {};
+  for (const field of DEVICE_FIELDS) {
+    const id = n[field];
+    if (id && (names[id] || oldNames[id])) n.names[id] = names[id] || oldNames[id];
+  }
+  return n;
+}
+
+module.exports = { buildPlan, normalizeSettings, remapDevices };
