@@ -170,12 +170,17 @@ async function setDevice(channel, deviceId) {
 // Switching a device rebuilds Sonar's audio path for the channel; mute and
 // volume set before it runs again are stored but not applied. isRunning turns
 // true before the path is fully rebuilt, so wait a moment longer.
+// Sonar logs "High call rate detected" for more than 3 calls to a path within
+// 500 ms. The caller has just read /classicRedirections, so even the first
+// check waits a full interval: at most 3 reads fall into any 500 ms.
+const REDIRECTION_CHECK_MS = 200;
+
 async function waitForRedirections(channels, timeoutMs = 4000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    await sleep(REDIRECTION_CHECK_MS);
     const list = (await call('GET', '/classicRedirections')) || [];
     if (channels.every((ch) => list.some((r) => r.id === ch && r.isRunning))) break;
-    await sleep(150);
   }
   await sleep(800);
 }

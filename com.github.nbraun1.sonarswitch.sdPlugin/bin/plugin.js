@@ -61,8 +61,16 @@ ws.on('message', (raw) => {
 // Applying a plan takes several requests (and seconds after a device switch);
 // running two at once would interleave them, so they run one after another.
 let queue = Promise.resolve();
+let applying = false;
 function exclusive(task) {
-  const run = queue.then(task);
+  const run = queue.then(async () => {
+    applying = true;
+    try {
+      return await task();
+    } finally {
+      applying = false;
+    }
+  });
   queue = run.catch(() => {});
   return run;
 }
@@ -234,7 +242,9 @@ function setKeyState(context, state) {
 let polling = false;
 let lastPollError = null;
 async function refreshStates() {
-  if (polling || visible.size === 0) return;
+  // While a plan is applied the setup is in flux, and the poll's reads would
+  // add to the plan's own reads of the same paths (see waitForRedirections).
+  if (polling || applying || visible.size === 0) return;
   polling = true;
   try {
     const [current, devices] = await Promise.all([sonar.getState(), sonar.getAudioDevices()]);
