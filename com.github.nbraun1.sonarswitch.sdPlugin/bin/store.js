@@ -14,8 +14,9 @@ const STATE_FILE = path.join(
   'state.json'
 );
 
+// active: pressedAt stamp of the key pressed last (see plugin.js).
 function emptyState() {
-  return { devices: {}, mute: {}, volume: {}, names: {}, updatedAt: null };
+  return { devices: {}, mute: {}, volume: {}, names: {}, active: null, updatedAt: null };
 }
 
 function load() {
@@ -53,4 +54,11 @@ function record(plan, names) {
   return state;
 }
 
-module.exports = { STATE_FILE, load, record };
+// Remember which key was pressed last, so it is lit again after a restart.
+function setActive(stamp) {
+  const state = load();
+  state.active = stamp;
+  save(state);
+}
+
+module.exports = { STATE_FILE, load, record, setActive };

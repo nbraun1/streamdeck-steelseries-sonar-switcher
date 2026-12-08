@@ -7,7 +7,6 @@ const store = require('./store');
 const { buildPlan, normalizeSettings, remapDevices } = require('./settings');
 
 const PROFILE_ACTION = 'com.github.nbraun1.sonarswitch.profile';
-const POLL_INTERVAL_MS = 3000;
 const SETTLE_RESEND_MS = 1500;
 const RESTORE_RETRY_MS = 5000;
 const RESTORE_MAX_ATTEMPTS = 60; // GG may start after Stream Deck; keep trying for ~5 minutes
@@ -61,16 +60,8 @@ ws.on('message', (raw) => {
 // Applying a plan takes several requests (and seconds after a device switch);
 // running two at once would interleave them, so they run one after another.
 let queue = Promise.resolve();
-let applying = false;
 function exclusive(task) {
-  const run = queue.then(async () => {
-    applying = true;
-    try {
-      return await task();
-    } finally {
-      applying = false;
-    }
-  });
+  const run = queue.then(task);
   queue = run.catch(() => {});
   return run;
 }
@@ -189,7 +180,6 @@ async function restoreOnStartup() {
         return true;
       });
       log(done ? `restored state from ${store.STATE_FILE}` : 'restore skipped: a key was pressed', plan);
-      refreshStates();
       return;
     } catch (e) {
       if (!isRetryable(e)) {
@@ -205,30 +195,18 @@ async function restoreOnStartup() {
 
 // ---------------------------------------------------------------- key state
 
-// context -> { settings, state, lastError }
+// context -> { settings, state, lastError, lastSkipped }
 const visible = new Map();
 
-// Devices are found the way applyPlan finds them: by id, else by saved name.
-// applyPlan skips devices that are not available, so such a device still
-// matches as long as the channel is not on another available device either.
-function matches(plan, current, devices, names) {
-  if (isEmpty(plan)) return false;
-  for (const [ch, id] of Object.entries(plan.devices)) {
-    const list = ch === 'mic' ? devices.inputs : devices.outputs;
-    let device;
-    try {
-      device = resolveDevice(id, list, names);
-    } catch {
-      if (list.some((d) => d.id === current.devices[ch])) return false;
-      continue;
-    }
-    if (current.devices[ch] !== device.id) return false;
-  }
-  for (const [ch, muted] of Object.entries(plan.mute)) if (current.mute[ch] !== muted) return false;
-  for (const [ch, volume] of Object.entries(plan.volume)) {
-    if (current.volume[ch] === undefined || Math.abs(current.volume[ch] - volume) > 0.006) return false;
-  }
-  return true;
+// The key pressed last (with success) is lit (state 1), all others are not;
+// Sonar is not asked. Every successful press stores a stamp both in the key's
+// settings (pressedAt) and in the state file; the key whose stamp matches is
+// the one pressed last. This survives restarts, page changes and edits in the
+// property inspector, and needs no stable key context.
+let activeStamp = store.load().active;
+
+function isActive(settings) {
+  return activeStamp != null && settings.pressedAt === activeStamp;
 }
 
 function setKeyState(context, state) {
@@ -238,31 +216,25 @@ function setKeyState(context, state) {
   send('setState', context, { state });
 }
 
-// Light the key (state 1) while Sonar's current setup matches the profile.
-let polling = false;
-let lastPollError = null;
-async function refreshStates() {
-  // While a plan is applied the setup is in flux, and the poll's reads would
-  // add to the plan's own reads of the same paths (see waitForRedirections).
-  if (polling || applying || visible.size === 0) return;
-  polling = true;
-  try {
-    const [current, devices] = await Promise.all([sonar.getState(), sonar.getAudioDevices()]);
-    lastPollError = null;
-    for (const [context, entry] of visible) {
-      const lit = matches(buildPlan(entry.settings), current, devices, entry.settings.names);
-      setKeyState(context, lit ? 1 : 0);
-    }
-  } catch (e) {
-    if (lastPollError !== e.message) log('poll failed:', e);
-    lastPollError = e.message;
-    for (const context of visible.keys()) setKeyState(context, 0);
-  } finally {
-    polling = false;
-  }
+function refreshKeys() {
+  for (const [context, entry] of visible) setKeyState(context, isActive(entry.settings) ? 1 : 0);
 }
 
-setInterval(refreshStates, POLL_INTERVAL_MS);
+// Marks the key as the one pressed last; settings are the key's current ones.
+function markPressed(context, settings) {
+  const stamp = Date.now();
+  const marked = { ...settings, pressedAt: stamp };
+  send('setSettings', context, marked);
+  const entry = visible.get(context);
+  if (entry) entry.settings = marked;
+  activeStamp = stamp;
+  try {
+    store.setActive(stamp);
+  } catch (e) {
+    log('could not save active key:', e);
+  }
+  refreshKeys();
+}
 
 // ---------------------------------------------------------------- property inspector
 
@@ -303,29 +275,32 @@ async function handleEvent(msg) {
   if (action && action !== PROFILE_ACTION) return;
 
   switch (event) {
-    case 'willAppear':
-      visible.set(context, { settings: currentSettings(context, payload.settings), state: payload.state });
-      refreshStates();
+    case 'willAppear': {
+      const settings = currentSettings(context, payload.settings);
+      visible.set(context, { settings, state: payload.state });
+      setKeyState(context, isActive(settings) ? 1 : 0);
       break;
+    }
 
     case 'willDisappear':
       visible.delete(context);
       break;
 
     case 'didReceiveSettings':
-      if (visible.has(context)) visible.get(context).settings = currentSettings(context, payload.settings);
-      refreshStates();
+      if (visible.has(context)) {
+        const settings = currentSettings(context, payload.settings);
+        visible.get(context).settings = settings;
+        setKeyState(context, isActive(settings) ? 1 : 0);
+      }
       break;
 
     case 'keyUp': {
       const entry = visible.get(context);
+      const settings = normalizeSettings(payload.settings).settings;
       try {
-        const { missing, updated } = await applyProfile(context, normalizeSettings(payload.settings).settings);
-        if (updated) {
-          send('setSettings', context, updated);
-          if (entry) entry.settings = updated;
-          log('updated device ids', context);
-        }
+        const { missing, updated } = await applyProfile(context, settings);
+        if (updated) log('updated device ids', context);
+        markPressed(context, updated || settings);
         if (entry) {
           entry.lastError = null;
           entry.lastSkipped = missing;
@@ -339,7 +314,6 @@ async function handleEvent(msg) {
         }
         send('showAlert', context);
       }
-      refreshStates();
       break;
     }
 

@@ -14,7 +14,9 @@ e.g. one key for your headset, one for your speakers.
   unmuted, new sliders start at Sonar's current volume. Devices can be left on *don't change*.
 - **Use current setup** fills the action from Sonar's current configuration.
 - **Live in GG** – changes show up in the GG UI immediately.
-- **Active indicator** – the key lights up while Sonar matches its profile.
+- **Active indicator** – the key pressed last stays lit, also after a restart. The plugin does
+  not poll Sonar in the background; it only talks to Sonar on a key press and when the
+  property inspector opens or reloads its device list.
 - **Restore on startup** – the last applied setup is saved to
   `%APPDATA%\com.github.nbraun1.sonarswitch\state.json` and re-applied when Stream Deck starts
   (waits up to ~5 minutes for GG/Sonar).
